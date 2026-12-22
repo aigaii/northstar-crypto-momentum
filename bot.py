@@ -98,12 +98,19 @@ def snapshot_equity(st, equity, positions):
     reconstructing them from free-text logs.
     """
     path = STATE_FILE + ".snapshots.jsonl"
+    peak = st.get("peak", equity) or equity
     row = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "equity": round(equity, 2),
         "profit": round(equity - 100000.0, 2),
-        "peak": round(st.get("peak", equity), 2),
+        "profit_pct": round((equity - 100000.0) / 1000.0, 4),
+        "peak": round(peak, 2),
+        # Drawdown from the running peak, in percent: the risk brake
+        # fires at 0.35%, so the snapshot series should show the
+        # approach to that line directly, not just raw equity.
+        "drawdown_pct": round(max(0.0, (peak - equity) / peak * 100.0), 4) if peak else 0.0,
         "orders": st.get("orders", 0),
+        "open_positions": len(positions),
         "positions": {s: p.get("qty") for s, p in positions.items()},
     }
     try:
@@ -309,6 +316,11 @@ def tick(st):
         log("SIGNAL", json.dumps({
             "symbol": symbol, "score": round(score, 4),
             "price": round(price, 4), "target_w": round(weight, 4),
+            # Tag the signal with the running commit and gross cap so a
+            # log spanning a bot restart mid-race stays attributable:
+            # which code decided, and under what exposure ceiling.
+            "commit8": COMMIT8, "gross_cap": round(gross_cap, 4),
+            "profit": round(profit, 2),
         }, sort_keys=True))
 
     total_target = sum(w for w, _, _ in targets.values())
