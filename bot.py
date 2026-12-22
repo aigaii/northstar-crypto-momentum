@@ -57,7 +57,7 @@ def http_json(url, method="GET", body=None, auth=False):
     # client_order_id in the body, so the venue replays rather than
     # duplicating the order.
     last = None
-    for attempt in range(3):
+    for attempt in range(4):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -66,7 +66,11 @@ def http_json(url, method="GET", body=None, auth=False):
             last = exc
             if hasattr(exc, "code"):  # HTTP error: a real answer, no retry
                 raise
-            time.sleep(2 * (attempt + 1))
+            # Exponential backoff (1s, 2s, 4s): the venue drops idle
+            # connections in bursts, and hammering straight back in
+            # mostly earns another disconnect.
+            if attempt < 3:
+                time.sleep(min(8.0, 2.0 ** attempt))
     raise last
 
 
@@ -83,6 +87,30 @@ def save_state(st):
     with open(tmp, "w") as f:
         json.dump(st, f)
     os.replace(tmp, STATE_FILE)
+
+
+def snapshot_equity(st, equity, positions):
+    """Append one JSONL equity/position snapshot next to the state file.
+
+    Observability only: a failed snapshot must never stop trading, so
+    every error is swallowed after a log line. The series lets us audit
+    drawdown-brake and profit-lock decisions after the race instead of
+    reconstructing them from free-text logs.
+    """
+    path = STATE_FILE + ".snapshots.jsonl"
+    row = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "equity": round(equity, 2),
+        "profit": round(equity - 100000.0, 2),
+        "peak": round(st.get("peak", equity), 2),
+        "orders": st.get("orders", 0),
+        "positions": {s: p.get("qty") for s, p in positions.items()},
+    }
+    try:
+        with open(path, "a") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception as exc:
+        log("snapshot error", repr(exc))
 
 
 def ema(values, span):
@@ -222,6 +250,7 @@ def tick(st):
     profit = equity - 100000.0
     log(f"equity={equity:.2f} profit={profit:+.2f} peak={st['peak']:.2f} "
         f"positions={ {s: p.get('qty') for s, p in positions.items()} } orders={st['orders']}")
+    snapshot_equity(st, equity, positions)
 
     # Deadline / session-close flatten locks the split return.
     if END_UTC:
@@ -274,7 +303,13 @@ def tick(st):
         if score > 0.15:
             weight = PER_SYMBOL * min(1.0, (score - 0.15) / 0.55 + 0.35)
         targets[symbol] = (weight, score, price)
-        log(f"signal {symbol} score={score:+.3f} price={price:.4f} target_w={weight:.3f}")
+        # Structured signal line: one JSON object per symbol per tick so
+        # post-race analysis can parse scores/weights without regexing
+        # free text. Keys are stable; add fields, never rename them.
+        log("SIGNAL", json.dumps({
+            "symbol": symbol, "score": round(score, 4),
+            "price": round(price, 4), "target_w": round(weight, 4),
+        }, sort_keys=True))
 
     total_target = sum(w for w, _, _ in targets.values())
     if total_target > gross_cap and total_target > 0:
